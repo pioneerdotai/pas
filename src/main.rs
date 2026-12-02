@@ -2,6 +2,7 @@ mod api;
 mod devices;
 mod signing;
 mod ui;
+mod update;
 
 use anyhow::{Context, Result, bail};
 use api::{HandleError, Published, Registry, Session};
@@ -27,6 +28,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Install the latest stable version of PAS.
+    Update,
     /// Publish an app package using the Registry URL and signing credentials from the environment.
     Publish {
         /// App package archive (.tar.gz).
@@ -44,6 +47,7 @@ fn main() {
     let cli = Cli::parse();
     let result = match cli.command {
         Some(Command::Publish { archive }) => publish_ci(&archive),
+        Some(Command::Update) => update::run().map(|_| ()),
         None => run_menu(cli.dev),
     };
     if let Err(error) = result {
@@ -97,6 +101,7 @@ fn run_menu(development: bool) -> Result<()> {
                     "Manage my apps — visibility and CI keys",
                     "Restore access — replace all device keys",
                     "Manage devices — approve or revoke a device",
+                    "Update PAS",
                 ],
             )? {
                 Some(0) => show_error(publish(&registry, &active.session)),
@@ -110,6 +115,11 @@ fn run_menu(development: bool) -> Result<()> {
                     Err(error) => ui::show_error(&error),
                 },
                 Some(3) => show_error(devices::manage(&registry, &active.session)),
+                Some(4) => {
+                    if update_from_menu() {
+                        return Ok(());
+                    }
+                }
                 _ => return ui::outro(),
             }
             ui::blank_line()?;
@@ -120,8 +130,14 @@ fn run_menu(development: bool) -> Result<()> {
                     "Register a developer profile",
                     "Restore developer access — use a recovery phrase",
                     "Link this computer — pair with a connected device",
+                    "Update PAS",
                 ],
             )? {
+                Some(3) => {
+                    if update_from_menu() {
+                        return Ok(());
+                    }
+                }
                 Some(choice) => {
                     let result = match choice {
                         0 => register(&registry),
@@ -138,6 +154,16 @@ fn run_menu(development: bool) -> Result<()> {
                 }
                 None => return ui::outro(),
             }
+        }
+    }
+}
+
+fn update_from_menu() -> bool {
+    match update::run() {
+        Ok(updated) => updated,
+        Err(error) => {
+            ui::show_error(&error);
+            false
         }
     }
 }
