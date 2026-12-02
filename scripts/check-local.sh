@@ -87,6 +87,7 @@ with tempfile.TemporaryDirectory() as work:
     with subprocess.Popen([os.environ["REGISTRY_BIN"], "serve", "--bind", f"127.0.0.1:{port}"]) as server:
         try:
             wait_ready(server)
+            request("v1/developers/northstar-dev/publication/check", 401, method="POST")
 
             def cli_input(text, env=None):
                 return subprocess.run([os.environ["CLI_BIN"]], input=text, capture_output=True,

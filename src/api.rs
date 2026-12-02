@@ -342,14 +342,11 @@ impl Registry {
         };
         report(PublicationProgress::Checking);
         let check =
-            signed_request(self.endpoint(&["v1", "developers", slug, "publication-check"])?)
+            signed_request(self.endpoint(&["v1", "developers", slug, "publication", "check"])?)
                 .header("pas-archive-size", size)
                 .send()
                 .map_err(request_error)?;
-        // Registries released before the publication check have no such route.
-        if check.status() != reqwest::StatusCode::NOT_FOUND {
-            checked_publication_response(check)?;
-        }
+        checked_publication_response(check)?;
         report(PublicationProgress::Upload {
             sent: 0,
             total: size,
