@@ -154,6 +154,8 @@ with tempfile.TemporaryDirectory() as work:
             result = ci_publish()
             assert result.returncode != 0 and "once every 30 minutes" in result.stderr
             assert "Try again in" in result.stderr
+            assert "Checking whether the Registry can accept this upload" in result.stderr
+            assert "Uploading " not in result.stderr
             set_test_publication_time("now() - interval '31 minutes'")
             fixture("other-app", "0.2.0")
             assert ci_publish().returncode != 0

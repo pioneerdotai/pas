@@ -5,7 +5,7 @@ use reqwest::{
     Url,
     blocking::{Body, Client, RequestBuilder, Response},
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
@@ -60,6 +60,7 @@ pub struct Release {
 
 pub enum PublicationProgress {
     Signing,
+    Checking,
     Upload { sent: u64, total: u64 },
 }
 
@@ -102,7 +103,7 @@ impl std::fmt::Display for HandleError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             Self::Invalid => {
-                "Use up to 96 lowercase letters or digits, with single hyphens between words."
+                "Use 1 to 96 lowercase letters or digits, with single hyphens between words."
             }
             Self::Reserved => "This slug is reserved. Choose a different one.",
             Self::Taken => "That developer handle is already taken. Try another one.",
@@ -164,9 +165,9 @@ impl Registry {
         recovery: &SigningKey,
         device: &SigningKey,
     ) -> Result<Session> {
-        let session = checked(self.client.post(self.base.join("v1/developers")?)
+        let session = read_response(self.client.post(self.base.join("v1/developers")?)
             .json(&serde_json::json!({ "name": name, "slug": slug, "email": email,
-                "recovery_key": signing::public_key(recovery), "device_key": signing::public_key(device) })))?.json()?;
+                "recovery_key": signing::public_key(recovery), "device_key": signing::public_key(device) })))?;
         Ok(with_device(session, device))
     }
 
@@ -181,17 +182,25 @@ impl Registry {
             nonce: String,
         }
         let url = self.endpoint(&["v1", "developers", slug, "recovery"])?;
-        let challenge: Challenge = checked(self.client.post(url.clone()))?.json()?;
+        let challenge: Challenge = read_response(self.client.post(url.clone()))?;
         let nonce = challenge.nonce;
         let device_key = signing::public_key(device);
         let signature = signing::sign(
             recovery,
             &format!("pas-recover-v1\n{slug}\n{nonce}\n{device_key}"),
         );
-        let session = checked(self.client.put(url).json(&serde_json::json!({
-            "nonce": nonce, "device_key": device_key, "signature": signature
-        })))?
-        .json()?;
+        let response = self
+            .client
+            .put(url)
+            .json(&serde_json::json!({
+                "nonce": nonce, "device_key": device_key, "signature": signature
+            }))
+            .send()
+            .map_err(request_error)?;
+        let session = decode(checked_response_with_auth(
+            response,
+            "The Registry could not verify recovery for this handle. Check the handle and recovery phrase, then restart recovery.",
+        )?)?;
         Ok(with_device(session, device))
     }
 
@@ -239,9 +248,9 @@ impl Registry {
             device,
             &format!("pas-device-request-v1\n{slug}\n{public_key}\n{name}"),
         );
-        let started: Started = checked(self.client
+        let started: Started = read_response(self.client
             .post(self.endpoint(&["v1", "developers", slug, "device-pairing"])? )
-            .json(&serde_json::json!({"name": name, "public_key": public_key, "signature": signature})))?.json()?;
+            .json(&serde_json::json!({"name": name, "public_key": public_key, "signature": signature})))?;
         Ok((started.code, with_device(started.session, device)))
     }
 
@@ -251,7 +260,7 @@ impl Registry {
             .get(self.endpoint(&["v1", "developers", &session.slug, "devices"])?)
             .bearer_auth(&session.token)
             .send()
-            .context("Could not reach the Registry")?;
+            .map_err(request_error)?;
         if response.status() == reqwest::StatusCode::UNAUTHORIZED {
             return Ok(false);
         }
@@ -260,12 +269,11 @@ impl Registry {
     }
 
     pub fn devices(&self, session: &Session) -> Result<Vec<Device>> {
-        Ok(checked(
+        read_response(
             self.client
                 .get(self.endpoint(&["v1", "developers", &session.slug, "devices"])?)
                 .bearer_auth(&session.token),
-        )?
-        .json()?)
+        )
     }
 
     pub fn approve_device(&self, session: &Session, code: &str) -> Result<()> {
@@ -296,8 +304,11 @@ impl Registry {
         mut report: PublicationReporter,
     ) -> Result<Published> {
         report(PublicationProgress::Signing);
-        let mut file = File::open(archive).context("Open the app archive")?;
-        let metadata = file.metadata()?;
+        let mut file = File::open(archive)
+            .context("Could not open the app archive. Check the path and read permissions")?;
+        let metadata = file
+            .metadata()
+            .context("Could not read the app archive details")?;
         ensure!(
             metadata.is_file() && (1..=268_435_456).contains(&metadata.len()),
             "Select an archive of at most 256 MiB"
@@ -307,7 +318,7 @@ impl Registry {
         let mut buffer = [0; 64 * 1024];
         let mut size = 0;
         loop {
-            let count = reader.read(&mut buffer)?;
+            let count = reader.read(&mut buffer).context("Could not read the app archive. Check read permissions or copy it to a local folder")?;
             if count == 0 {
                 break;
             }
@@ -316,11 +327,29 @@ impl Registry {
         }
         ensure!(
             size == metadata.len(),
-            "The archive changed while it was being signed"
+            "The archive changed while it was being signed. Let the build finish and select the archive again."
         );
         let digest = hex::encode(sha.finalize());
-        file.rewind()?;
+        file.rewind()
+            .context("Could not reopen the app archive for upload")?;
         let signature = signing::sign(key, &format!("pas-release-v1\n{slug}\n{digest}\n{size}"));
+        let signed_request = |endpoint| {
+            self.client
+                .post(endpoint)
+                .header("pas-public-key", signing::public_key(key))
+                .header("pas-sha256", &digest)
+                .header("pas-signature", &signature)
+        };
+        report(PublicationProgress::Checking);
+        let check =
+            signed_request(self.endpoint(&["v1", "developers", slug, "publication-check"])?)
+                .header("pas-archive-size", size)
+                .send()
+                .map_err(request_error)?;
+        // Registries released before the publication check have no such route.
+        if check.status() != reqwest::StatusCode::NOT_FOUND {
+            checked_publication_response(check)?;
+        }
         report(PublicationProgress::Upload {
             sent: 0,
             total: size,
@@ -331,18 +360,15 @@ impl Registry {
             sent: 0,
             report,
         };
-        checked(
-            self.client
-                .post(self.endpoint(&["v1", "developers", slug, "apps"])?)
-                .timeout(Duration::from_secs(660))
-                .header("pas-public-key", signing::public_key(key))
-                .header("pas-sha256", digest)
-                .header("pas-signature", signature)
-                .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-                .body(Body::sized(upload, size)),
-        )?
-        .json()
-        .context("Read the publication response")
+        let response = signed_request(self.endpoint(&["v1", "developers", slug, "apps"])?)
+            .timeout(Duration::from_secs(660))
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .body(Body::sized(upload, size))
+            .send()
+            .map_err(request_error)
+            .context("Publication status is unknown. Check Manage my apps before retrying")?;
+        decode(checked_publication_response(response)?)
+            .context("Could not confirm publication. Check Manage my apps before retrying")
     }
 
     pub fn apps(&self, session: &Session) -> Result<Vec<App>> {
@@ -350,7 +376,7 @@ impl Registry {
         let mut apps = Vec::new();
         loop {
             let page: Page =
-                checked(self.client.get(url.clone()).bearer_auth(&session.token))?.json()?;
+                read_response(self.client.get(url.clone()).bearer_auth(&session.token))?;
             apps.extend(page.apps);
             let Some(after) = page.next_after else {
                 return Ok(apps);
@@ -409,10 +435,49 @@ fn with_device(session: IssuedSession, key: &SigningKey) -> Session {
 }
 
 fn checked(request: RequestBuilder) -> Result<Response> {
-    checked_response(request.send().context("Could not reach the Registry")?)
+    checked_response(request.send().map_err(request_error)?)
+}
+
+fn read_response<T: DeserializeOwned>(request: RequestBuilder) -> Result<T> {
+    decode(checked(request)?)
+}
+
+fn decode<T: DeserializeOwned>(response: Response) -> Result<T> {
+    response.json().map_err(request_error)
+}
+
+fn request_error(error: reqwest::Error) -> anyhow::Error {
+    let message = if error.is_timeout() {
+        "The Registry request timed out. Check your connection and try again."
+    } else if error.is_connect() {
+        "Could not connect to the Registry. Check the Registry address and your connection."
+    } else if error.is_decode() {
+        "The Registry returned an unexpected response. Check the Registry address and try again."
+    } else if error.is_body() {
+        "The request or response was interrupted before it finished."
+    } else if error.is_builder() {
+        "PAS could not prepare the request. Check the supplied values and try again."
+    } else {
+        "The Registry request failed. Check your connection and try again."
+    };
+    anyhow::anyhow!(message)
 }
 
 fn checked_response(response: Response) -> Result<Response> {
+    checked_response_with_auth(
+        response,
+        "This device's credential is invalid, expired or revoked. Link the device again or restore developer access.",
+    )
+}
+
+fn checked_publication_response(response: Response) -> Result<Response> {
+    checked_response_with_auth(
+        response,
+        "The signing key is invalid, expired or revoked. Use a connected PAS device or an active CI signing key for this app.",
+    )
+}
+
+fn checked_response_with_auth(response: Response, auth_help: &str) -> Result<Response> {
     let status = response.status();
     if status.is_success() {
         return Ok(response);
@@ -428,8 +493,10 @@ fn checked_response(response: Response) -> Result<Response> {
         Some("slug_reserved") => bail!(HandleError::Reserved),
         Some("invalid_slug") => bail!(HandleError::Invalid),
         Some("invalid_name") => "Enter a display name between 1 and 120 characters.",
-        Some("invalid_token") => "The credential or recovery proof is invalid, expired or revoked.",
-        Some("invalid_email") => "A valid contact email is required.",
+        Some("invalid_token") => auth_help,
+        Some("invalid_email") => {
+            "A valid contact email is required. Enter an address such as name@example.com."
+        }
         Some("invalid_device_name") => "Enter a device name between 1 and 80 characters.",
         Some("invalid_pairing_code") => {
             "Enter the 16-character pairing code shown on the new device."
@@ -441,17 +508,31 @@ fn checked_response(response: Response) -> Result<Response> {
         Some("device_limit") => {
             "This account already has 10 devices. Revoke a device before adding another."
         }
-        Some("device_not_found") => "This device is no longer active.",
-        Some("invalid_signature" | "signature_required") => {
-            "The release signature is missing or invalid."
+        Some("device_not_found") => {
+            "This device is no longer active. Reopen Manage devices to refresh the list."
         }
-        Some("forbidden") => "This access token cannot manage the selected developer.",
-        Some("app_owned_by_another_developer") => "This app belongs to another developer.",
+        Some("app_not_found") => {
+            "This app is unavailable. Reopen Manage my apps to refresh the list."
+        }
+        Some("invalid_signing_key") => {
+            "The signing key is invalid. Check the public key you entered or reconnect this device."
+        }
+        Some("invalid_signature" | "signature_required") => {
+            "The signature is missing or invalid. Check the signing key and try again."
+        }
+        Some("forbidden") => {
+            "This credential cannot manage the selected developer. Check the developer handle and use a credential for that account."
+        }
+        Some("app_owned_by_another_developer") => {
+            "This app belongs to another developer. Publish under an available app slug or use the owning account."
+        }
         Some("version_conflict") => {
             "This version already exists with different contents. Build a new version."
         }
         Some("version_not_newer") => "Choose a version newer than the current release.",
-        Some("app_quota_reached") => "A developer account can own at most 5 apps.",
+        Some("app_quota_reached") => {
+            "This developer account already owns 5 apps. You can still publish a new version of an existing app."
+        }
         Some("publish_cooldown") => "A developer account can publish once every 30 minutes.",
         Some("upload_attempt_limit") => {
             "This developer account has reached its upload attempt limit."
@@ -460,17 +541,56 @@ fn checked_response(response: Response) -> Result<Response> {
             "This developer account already has an upload in progress."
         }
         Some("uploads_busy" | "registry_busy") => "The Registry is busy.",
+        Some("developer_service_unavailable") => {
+            "The developer API is temporarily unavailable. Try again later."
+        }
+        Some("archive_digest_mismatch" | "invalid_archive_digest" | "invalid_archive_size") => {
+            "The archive size or checksum is invalid. Rebuild the package and try again."
+        }
+        Some("upload_failed") => {
+            "The Registry did not receive the complete archive. Check your connection and try again."
+        }
+        Some("upload_rate_limit") => "Too many uploads recently started from this connection.",
+        Some("registration_rate_limit") => "Too many registration attempts from this connection.",
+        Some("recovery_rate_limit") => "Too many recovery attempts from this connection.",
+        Some("pairing_rate_limit") => "Too many device pairing attempts from this connection.",
         _ if status == reqwest::StatusCode::TOO_MANY_REQUESTS => {
             "The Registry request limit was reached."
         }
-        Some("archive_too_large") => "The archive exceeds the 256 MiB upload limit.",
+        Some("archive_too_large") => {
+            "The archive exceeds the 256 MiB upload limit. Reduce the archive size and try again."
+        }
         Some("invalid_app_archive") => {
             "The Registry could not read this package. Choose a Pioneer .tar.gz archive with app.json."
         }
         Some("upload_timeout") => "The upload timed out. Try again.",
-        _ => bail!("Registry returned HTTP {status}"),
+        _ => match status.as_u16() {
+            300..=399 | 404 | 405 => {
+                "This Registry endpoint is unavailable. Check the Registry address and update PAS if needed."
+            }
+            400 | 422 => {
+                "The Registry could not accept this request. Check the entered values and try again."
+            }
+            401 | 403 => {
+                "The Registry denied access. Check that you are using the correct developer account or signing key."
+            }
+            408 | 504 => "The Registry timed out processing the request. Try again later.",
+            409 => "The Registry found a conflict. Refresh the relevant list before trying again.",
+            413 => {
+                "The request exceeds the Registry upload limit. Reduce the package size and try again."
+            }
+            500..=599 => "The Registry could not process the request. Try again later.",
+            _ => bail!(
+                "The Registry returned HTTP {status}. Check the Registry address and try again."
+            ),
+        },
     };
     if let Some(seconds) = retry_after {
+        let minutes = seconds / 60;
+        let seconds = seconds % 60;
+        if minutes > 0 {
+            bail!("{explanation} Try again in {minutes}m {seconds}s.");
+        }
         bail!("{explanation} Try again in {seconds}s.");
     }
     bail!("{explanation}")

@@ -267,7 +267,9 @@ fn save_session(config: &Path, registry: &Registry, session: Session) -> Result<
         registry: registry.address().into(),
         session,
     };
-    save(config, &profile)?;
+    save(config, &profile).with_context(|| {
+        format!("The Registry issued a session, but PAS could not save {}. Check write permissions, then link this device or restore access", config.display())
+    })?;
     ui::success(format!("Connected as @{}.", profile.session.slug))?;
     Ok(profile)
 }
@@ -388,9 +390,9 @@ fn load(path: &Path) -> Result<Option<Profile>> {
     match fs::read(path) {
         Ok(data) => serde_json::from_slice(&data)
             .map(Some)
-            .context("Read your saved Registry profile"),
+            .with_context(|| format!("The saved PAS profile at {} is unreadable. Restore a backup or use another profile path via PIONEER_APPS_CONFIG", path.display())),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).context("Open your saved Registry profile"),
+        Err(error) => Err(error).with_context(|| format!("Could not open the saved PAS profile at {}. Check the path and read permissions", path.display())),
     }
 }
 

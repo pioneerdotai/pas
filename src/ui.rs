@@ -268,6 +268,12 @@ impl PublicationDisplay {
                 self.bar = Some(bar);
             }
             PublicationProgress::Signing => self.spinner(format!("Signing {}…", self.name)),
+            PublicationProgress::Checking => {
+                if let Some(bar) = self.bar.take() {
+                    bar.finish_and_clear();
+                }
+                self.spinner("Checking whether the Registry can accept this upload…".into());
+            }
             PublicationProgress::Upload { sent: 0, total } if self.terminal => {
                 if let Some(bar) = self.bar.take() {
                     bar.finish_and_clear();
