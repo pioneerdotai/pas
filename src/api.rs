@@ -204,6 +204,29 @@ impl Registry {
         Ok(with_device(session, device))
     }
 
+    pub fn ci_keys(&self, session: &Session, app: &App) -> Result<Vec<String>> {
+        let url = self.endpoint(&[
+            "v1",
+            "developers",
+            &session.slug,
+            "apps",
+            &app.slug,
+            "ci-keys",
+        ])?;
+        let mut keys = Vec::<String>::new();
+        loop {
+            let mut request = self.client.get(url.clone()).bearer_auth(&session.token);
+            if let Some(after) = keys.last() {
+                request = request.query(&[("after", after)]);
+            }
+            let page: Vec<String> = read_response(request)?;
+            if page.is_empty() {
+                return Ok(keys);
+            }
+            keys.extend(page);
+        }
+    }
+
     pub fn change_ci_key(
         &self,
         session: &Session,

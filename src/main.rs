@@ -351,31 +351,10 @@ fn manage(registry: &Registry, session: &Session) -> Result<()> {
         return Ok(());
     };
     let app = &apps[selected];
-    match ui::choose(
-        "Manage this app",
-        &[
-            "Change visibility",
-            "Create CI signing key",
-            "Revoke CI signing key",
-        ],
-    )? {
+    match ui::choose("Manage this app", &["Change visibility", "Manage CI keys"])? {
         Some(0) => {}
         Some(1) => {
-            let key = signing::new_key()?;
-            let public_key = signing::public_key(&key);
-            registry.change_ci_key(session, app, &public_key, false)?;
-            ui::status("Save the private key as PAS_SIGNING_KEY in your CI secrets.")?;
-            println!("Public key (for revocation): {public_key}");
-            println!("PAS_SIGNING_KEY: {}", hex::encode(key.to_bytes()));
-            return Ok(());
-        }
-        Some(2) => {
-            let Some(public_key) = ui::prompt("Public key to revoke", None)? else {
-                return Ok(());
-            };
-            registry.change_ci_key(session, app, &public_key, true)?;
-            ui::success("CI signing key revoked.")?;
-            return Ok(());
+            return manage_ci_keys(registry, session, app);
         }
         _ => return Ok(()),
     }
@@ -394,6 +373,38 @@ fn manage(registry: &Registry, session: &Session) -> Result<()> {
     let visibility = ["public", "unlisted", "private"][selected];
     registry.set_visibility(session, app, visibility)?;
     ui::success(format!("{} is now {}.", app.name, visibility))?;
+    Ok(())
+}
+
+fn manage_ci_keys(registry: &Registry, session: &Session, app: &api::App) -> Result<()> {
+    let keys = registry.ci_keys(session, app)?;
+    if keys.is_empty() {
+        ui::status("This app has no active CI signing keys.")?;
+    }
+    let mut options = vec!["Create a CI signing key"];
+    options.extend(keys.iter().map(String::as_str));
+    match ui::choose("Manage CI keys · choose a key to revoke it", &options)? {
+        Some(0) => {
+            let key = signing::new_key()?;
+            let public_key = signing::public_key(&key);
+            registry.change_ci_key(session, app, &public_key, false)?;
+            ui::status("Save the private key as PAS_SIGNING_KEY in your CI secrets.")?;
+            println!("Public key: {public_key}");
+            println!("PAS_SIGNING_KEY: {}", hex::encode(key.to_bytes()));
+        }
+        Some(index) => {
+            let public_key = &keys[index - 1];
+            if ui::choose(
+                &format!("Revoke this CI key for {}?", app.name),
+                &["Revoke key"],
+            )? == Some(0)
+            {
+                registry.change_ci_key(session, app, public_key, true)?;
+                ui::success("CI signing key revoked.")?;
+            }
+        }
+        None => {}
+    }
     Ok(())
 }
 

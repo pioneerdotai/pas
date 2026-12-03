@@ -125,9 +125,12 @@ with tempfile.TemporaryDirectory() as work:
             request("v1/developers/northstar-dev/apps", 401, method="POST",
                     token=previous["token"], body=b"unsigned")
 
-            result = cli_input("2\n1\n2\n0\n")
+            result = cli_input("2\n1\n2\n1\n0\n")
             ci_key = re.search(r"PAS_SIGNING_KEY: ([0-9a-f]{64})", result.stdout)[1]
-            ci_public = re.search(r"Public key \(for revocation\): ([0-9a-f]{64})", result.stdout)[1]
+            ci_public = re.search(r"Public key: ([0-9a-f]{64})", result.stdout)[1]
+            ci_keys_path = f"v1/developers/northstar-dev/apps/{app_slug}/ci-keys"
+            request(ci_keys_path, 401)
+            assert request(ci_keys_path, 200, token=previous["token"]) == [ci_public]
             request("v1/developers/northstar-dev/apps", 413, method="POST", body=b"", headers={
                 "Content-Length": str(256 * 1024 * 1024 + 1),
                 "Pas-Public-Key": ci_public, "Pas-Signature": "00" * 64, "Pas-Sha256": "00" * 32,
@@ -206,8 +209,9 @@ with tempfile.TemporaryDirectory() as work:
             assert request("v1/developers", 429, method="POST", body=registration,
                            headers={"X-Real-IP": "192.0.2.10"}) == "registration_rate_limit"
             assert "email" not in request(f"v1/apps/{app_slug}", 200)["developer"]
-            result = cli_input(f"2\n1\n3\n{ci_public}\n0\n")
+            result = cli_input("2\n1\n2\n2\n1\n0\n")
             assert "CI signing key revoked." in result.stdout, result.stderr
+            assert request(ci_keys_path, 200, token=current["token"]) == []
             assert ci_publish().returncode != 0
             assert request(f"v1/apps/{app_slug}/releases/0.2.0/signature", 200) == signed
         finally:
