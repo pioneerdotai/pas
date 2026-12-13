@@ -551,7 +551,7 @@ fn checked_response_with_auth(response: Response, auth_help: &str) -> Result<Res
         }
         Some("version_not_newer") => "Choose a version newer than the current release.",
         Some("app_quota_reached") => {
-            "This developer account already owns 5 apps. You can still publish a new version of an existing app."
+            "This developer account has reached its app limit. You can still publish a new version of an existing app."
         }
         Some("publish_cooldown") => "A developer account can publish once every 30 minutes.",
         Some("upload_attempt_limit") => {
